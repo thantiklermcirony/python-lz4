@@ -1,3 +1,4 @@
+import io
 import os
 import pytest
 import threading
@@ -125,3 +126,48 @@ def test_lz4frame_flush(tmp_path):
 
         with lz4frame.open(tmp_path / f"testfile_{thread_id}", mode="r") as fp_read:
             assert fp_read.read() == data_1 + data_2
+
+
+def test_lz4frame_short_writes(auto_flush, return_bytearray):
+    class ShortWriter(io.BytesIO):
+        def write(self, data):
+            return super().write(data[:3])
+
+    output = ShortWriter()
+    with lz4frame.open(output, 'wb', auto_flush=auto_flush,
+                       return_bytearray=return_bytearray) as fp:
+        assert fp.write(b'first') == 5
+        fp.flush()
+        assert fp.write(b'second') == 6
+        assert fp.tell() == 11
+    with lz4frame.open(io.BytesIO(output.getvalue()), 'rb') as fp:
+        assert fp.read() == b'firstsecond'
+
+
+@pytest.mark.parametrize('count', [0, None, -1, 100])
+def test_lz4frame_invalid_write_count(count):
+    class StalledWriter(io.BytesIO):
+        def write(self, data):
+            return count
+
+    output = StalledWriter()
+    with pytest.raises(BlockingIOError if count is None else OSError):
+        with lz4frame.open(output, 'wb') as fp:
+            fp.write(b'data')
+    assert not output.closed
+
+
+def test_lz4frame_stops_after_write_error():
+    class FailedWriter(io.BytesIO):
+        def write(self, data):
+            if self.tell():
+                raise OSError('write failed')
+            return super().write(data)
+
+    output = FailedWriter()
+    fp = lz4frame.open(output, 'wb', auto_flush=True)
+    with pytest.raises(OSError, match='write failed'):
+        fp.write(b'data')
+    assert fp.closed
+    fp.close()
+    assert not output.closed

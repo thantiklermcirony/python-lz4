@@ -544,7 +544,7 @@ class LZ4FrameFile(_compression.BaseStream):
 
         if self._mode == _MODE_WRITE:
             self._source_size = source_size
-            self._fp.write(self._compressor.begin(source_size=source_size))
+            self._write_all(self._compressor.begin(source_size=source_size))
 
     def close(self):
         """Flush and close the file.
@@ -709,6 +709,29 @@ class LZ4FrameFile(_compression.BaseStream):
         self._check_can_read()
         return self._buffer.readline(size)
 
+    def _write_all(self, data):
+        """Write a complete frame fragment even when the sink writes a prefix."""
+        try:
+            while data:
+                written = self._fp.write(data)
+                if written is None:
+                    raise BlockingIOError("LZ4 output stream would block")
+                if written == len(data):
+                    return
+                if written <= 0 or written > len(data):
+                    raise OSError("Invalid byte count from LZ4 output stream")
+                data = memoryview(data)[written:]
+        except BaseException:
+            # The compressor has already advanced. Don't append another
+            # fragment on close after an incomplete write.
+            self._mode = _MODE_CLOSED
+            self._compressor = None
+            if self._closefp:
+                self._closefp = False
+                self._fp.close()
+            self._fp = None
+            raise
+
     def write(self, data):
         """Write a bytes object to the file.
 
@@ -735,10 +758,10 @@ class LZ4FrameFile(_compression.BaseStream):
 
         if not self._compressor.started():
             header = self._compressor.begin(source_size=self._source_size)
-            self._fp.write(header)
+            self._write_all(header)
 
         compressed = self._compressor.compress(data)
-        self._fp.write(compressed)
+        self._write_all(compressed)
         self._pos += length
         return length
 
@@ -749,7 +772,7 @@ class LZ4FrameFile(_compression.BaseStream):
         to be used normally after flushing.
         """
         if self.writable() and self._compressor.has_context():
-            self._fp.write(self._compressor.flush())
+            self._write_all(self._compressor.flush())
         self._fp.flush()
 
     def seek(self, offset, whence=io.SEEK_SET):
